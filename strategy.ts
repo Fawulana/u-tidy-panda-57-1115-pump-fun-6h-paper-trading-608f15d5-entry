@@ -9,17 +9,28 @@
 // inside bigWindow slots, on a curve with enough real SOL reserve that the 1%-of-reserve
 // order cap still allows a meaningful position.
 //
-// Exits let winners run: a stop against cost, a wide trailing stop that arms only after a
-// substantial rise, and a generous time limit. Tight take-profits were worse -- the edge is
-// in the right tail, so truncating it destroys the expectancy. A curve that completes is
-// closed by the replay itself at its final reserves.
+// Tuning round (measured on the dev window's four 6h quarters and ten overlapping 6h
+// windows, the final window's length): entries only on fresh curves -- at least minAge
+// slots after first sight (skips the bundled launch-second buys) and at most maxAge slots
+// old (stale revivals do not follow through) -- with at least recentNeed whale buys inside
+// the last recentWindow slots, so the accumulation is still live, not just inside the wider
+// count window. Re-entry cooldown is short: a curve that just paid is often still being
+// pushed, and waiting most of an hour forfeits the second leg. Position size is scaled up
+// from the first version; drawdown stayed far inside the 50% guardrail at this size.
+//
+// Exits: a stop against cost, a full take-profit once the close value doubles cost (banking
+// the double and freeing the slot for a re-entry beat letting every winner ride the trailing
+// stop's giveback), a wide trailing stop that arms only after a substantial rise, and a
+// generous time limit. A curve that completes is closed by the replay itself at its final
+// reserves.
 //
 // Guardrail probes: the run needs round trips on at least 20 distinct coins, and whale
 // episodes alone may not reach that in 6 hours. When distinct coins traded lag a pace that
 // reaches the target well inside the window, the bot opens a tiny round trip (buy, then sell
 // as soon as the buy lands) on a liquid curve it has not traded yet. Probe cost is a small
 // fraction of a percent of capital; missing the guardrail would rank the whole run below
-// every qualifying entry.
+// every qualifying entry. The target sits a little above the guardrail so probes stop
+// competing with main entries for the position slots once qualification is safe.
 //
 // Deterministic: no clock, no randomness, no environment; iteration only over
 // insertion-ordered maps fed by the batch stream. Block time comes from the events.
@@ -33,11 +44,15 @@ export interface Params {
   needBig: number;
   /** Whale-count window, in slots. */
   bigWindow: number;
+  /** Of those, at least this many inside the last recentWindow slots. */
+  recentNeed: number;
+  recentWindow: number;
   /** Real SOL reserve bounds at entry. */
   minRqSol: number;
   maxRqSol: number;
-  /** Slots since the curve was first seen before an entry is allowed. */
+  /** Slots since the curve was first seen: entry allowed only inside [minAge, maxAge]. */
   minAge: number;
+  maxAge: number;
   /** SOL to put into one position (the 1%-of-reserve cap applies too). */
   stakeSol: number;
   /** Add this much on each further whale buy while holding and in profit, up to maxStakeSol. */
@@ -46,8 +61,10 @@ export interface Params {
   /** Smallest buy worth paying the tx fee for. */
   minBuySol: number;
   buySlipBps: number;
-  /** Exits: stop vs cost; trailing stop armed after +trailArm; time limit in slots. */
+  /** Exits: stop vs cost; full take-profit at +takeProfit; trailing stop armed after
+   *  +trailArm; time limit in slots. */
   stopLoss: number;
+  takeProfit: number;
   trail: number;
   trailArm: number;
   maxHold: number;
@@ -68,23 +85,27 @@ export const DEFAULT_PARAMS: Params = {
   bigSol: 2,
   needBig: 5,
   bigWindow: 150,
+  recentNeed: 2,
+  recentWindow: 50,
   minRqSol: 5,
   maxRqSol: 90,
-  minAge: 0,
-  stakeSol: 0.3,
-  addSol: 0.35,
-  maxStakeSol: 1.6,
+  minAge: 30,
+  maxAge: 500,
+  stakeSol: 0.525,
+  addSol: 0.6125,
+  maxStakeSol: 2.8,
   minBuySol: 0.02,
   buySlipBps: 1500,
   stopLoss: 0.15,
+  takeProfit: 1,
   trail: 0.25,
   trailArm: 0.45,
   maxHold: 800,
-  cooldown: 800,
+  cooldown: 100,
   maxEntries: 3,
   maxMain: 4,
-  maxExposureSol: 4,
-  targetCoins: 32,
+  maxExposureSol: 7,
+  targetCoins: 26, // guardrail is 20; margin for a quiet final window
   paceSecs: 18_000,
   probeSol: 0.02,
 };
@@ -131,12 +152,12 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     return t;
   };
 
-  /** Whale buys (recorded buys of at least bigSol) inside the last bigWindow slots. */
-  const whaleCount = (t: Tape, now: number): number => {
+  /** Whale buys (recorded buys of at least bigSol) inside the last `window` slots. */
+  const whaleCount = (t: Tape, now: number, window: number): number => {
     let n = 0;
     for (let i = t.trades.length - 1; i >= 0; i--) {
       const tr = t.trades[i]!;
-      if (tr.slot <= now - p.bigWindow) break;
+      if (tr.slot <= now - window) break;
       if (tr.buy && tr.sol >= p.bigSol) n++;
     }
     return n;
@@ -211,6 +232,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         h.lastValue = value;
         let exit = h.exiting;
         if (!exit && value < cost * (1 - p.stopLoss)) exit = true;
+        if (!exit && value >= cost * (1 + p.takeProfit)) exit = true;
         if (!exit && h.peakValue >= cost * (1 + p.trailArm) && value < h.peakValue * (1 - p.trail)) exit = true;
         if (!exit && now - h.opened > p.maxHold) exit = true;
         if (!exit) continue;
@@ -253,9 +275,10 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         if (h === undefined) {
           if (slotsLeft <= 0 || mainLeft <= 0) continue;
           if (t.entries >= p.maxEntries || now - t.lastExit < p.cooldown) continue;
-          if (now - t.firstSeen < p.minAge) continue;
+          if (now - t.firstSeen < p.minAge || now - t.firstSeen > p.maxAge) continue;
           if (rqSol < p.minRqSol || rqSol > p.maxRqSol) continue;
-          if (whaleCount(t, now) < p.needBig) continue;
+          if (whaleCount(t, now, p.bigWindow) < p.needBig) continue;
+          if (whaleCount(t, now, p.recentWindow) < p.recentNeed) continue;
           want = p.stakeSol;
         } else {
           if (p.addSol <= 0 || h.exiting || !h.filled) continue;
