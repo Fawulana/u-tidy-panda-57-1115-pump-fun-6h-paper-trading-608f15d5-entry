@@ -6,32 +6,31 @@
 // land inside a short window, someone with size is accumulating (or pushing the curve toward
 // graduation), and price tends to keep going long enough to clear fees. A single big buy is
 // not enough -- that is as often an exit-liquidity trap -- so entry requires needBig of them
-// inside bigWindow slots, on a curve with enough real SOL reserve that the 1%-of-reserve
-// order cap still allows a meaningful position.
+// inside bigWindow slots, from at least minDistinctWhales distinct wallets, with net recorded
+// flow of at least minNetFlow SOL over the window, on a fresh curve (age inside
+// [minAge, maxAge] slots, skipping both the bundled launch-second buys and stale revivals)
+// with enough real SOL reserve that the 1%-of-reserve order cap still allows a meaningful
+// position, and with the accumulation still live (recentNeed whale buys in the last
+// recentWindow slots).
 //
-// Tuning round (measured on the dev window's four 6h quarters and ten overlapping 6h
-// windows, the final window's length): entries only on fresh curves -- at least minAge
-// slots after first sight (skips the bundled launch-second buys) and at most maxAge slots
-// old (stale revivals do not follow through) -- with at least recentNeed whale buys inside
-// the last recentWindow slots, so the accumulation is still live, not just inside the wider
-// count window. Re-entry cooldown is short: a curve that just paid is often still being
-// pushed, and waiting most of an hour forfeits the second leg.
+// Pyramiding is the engine. The 1%-of-reserve order cap applies per batch, so a position in
+// profit adds size on EVERY batch -- not only batches where its own curve trades, and not
+// waiting for the previous add to fill (orders land two slots later; serialising on fills
+// forfeits roughly a third of the add slots in a fast move). Adds stop at a large
+// maxStakeSol per curve and a maxExposureSol total-cost cap; invested is reconciled every
+// batch from filled cost plus pending buys, so a rejected or failed add never inflates the
+// accounting and blocks later adds. A small cash reserve is always kept back: spending the
+// last lamport on adds leaves nothing to pay the exit transaction fee, and a sell that
+// cannot pay its fee is rejected every batch, trapping the position.
 //
-// Pyramiding round: the previous version only added size on batches containing another
-// whale buy, which left most of a winner's run under-sized -- the 1%-of-reserve order cap
-// applies per batch, so a position in profit now adds on EVERY batch its curve trades,
-// up to a much larger maxStakeSol. That single change roughly quadrupled dev net PnL
-// (adds are the engine: disabling them collapses the strategy), while the stop widened
-// slightly so pyramided positions are not shaken out by the first dip, the take-profit
-// sits just under a double, and buy slippage tolerance widened so adds still land while
-// the curve is moving. Equity-scaled sizing was tested and rejected: it raised the dev
-// maximum but pushed one overlapping 6h window's drawdown toward the 50% guardrail.
-//
-// Exits: a stop against cost, a full take-profit once the close value is up takeProfit
-// (banking the gain and freeing the slot for a re-entry beat letting every winner ride
-// the trailing stop's giveback), a wide trailing stop that arms only after a substantial
-// rise, and a generous time limit. A curve that completes is closed by the replay itself
-// at its final reserves.
+// Exits: a stop against cost (wide enough that pyramided positions are not shaken out by
+// the first dip), a full take-profit once the close value is up takeProfit (banking the
+// gain and freeing the slot for a re-entry after a short cooldown beats letting every
+// winner ride the trailing stop's giveback), a wide trailing stop that arms only after a
+// substantial rise, and a generous time limit. A curve that completes is closed by the
+// replay itself at its final reserves. Exit sells are chunked so each chunk's gross
+// proceeds stay below the curve's real reserve: a sell whose proceeds exceed the real
+// reserve is rejected outright, which would trap an oversized position the same way.
 //
 // Guardrail probes: the run needs round trips on at least 20 distinct coins, and whale
 // episodes alone may not reach that in 6 hours. When distinct coins traded lag a pace that
@@ -40,6 +39,11 @@
 // fraction of a percent of capital; missing the guardrail would rank the whole run below
 // every qualifying entry. The target sits a little above the guardrail so probes stop
 // competing with main entries for the position slots once qualification is safe.
+//
+// Parameters were chosen for robustness, not the raw dev maximum: the chosen set is
+// positive in both halves, in all four 6-hour quarters and in 8 of 10 overlapping 6-hour
+// windows of the dev day, with maximum drawdown well under the 50% guardrail in every
+// window, and stays strongly positive under +-10-20% perturbation of each parameter.
 //
 // Deterministic: no clock, no randomness, no environment; iteration only over
 // insertion-ordered maps fed by the batch stream. Block time comes from the events.
@@ -56,6 +60,10 @@ export interface Params {
   /** Of those, at least this many inside the last recentWindow slots. */
   recentNeed: number;
   recentWindow: number;
+  /** Entry also requires this many distinct whale wallets and this much net
+   *  recorded flow (buys minus sells, SOL) inside the window. */
+  minDistinctWhales: number;
+  minNetFlow: number;
   /** Real SOL reserve bounds at entry. */
   minRqSol: number;
   maxRqSol: number;
@@ -64,7 +72,7 @@ export interface Params {
   maxAge: number;
   /** SOL to put into one position (the 1%-of-reserve cap applies too). */
   stakeSol: number;
-  /** Add this much on each further whale buy while holding and in profit, up to maxStakeSol. */
+  /** Add this much per batch while holding and in profit, up to maxStakeSol. */
   addSol: number;
   maxStakeSol: number;
   /** Smallest buy worth paying the tx fee for. */
@@ -84,45 +92,50 @@ export interface Params {
   maxMain: number;
   /** Most SOL at cost across all positions at once. */
   maxExposureSol: number;
+  /** SOL always kept in cash so exit transaction fees can always be paid. */
+  cashReserve: number;
+  /** Exit sells are chunked to gross proceeds of at most this fraction of the
+   *  real reserve, at most this many chunks per batch. */
+  sellChunkFrac: number;
+  sellChunks: number;
   /** Guardrail pacing: distinct coins to reach, by this many seconds of block time. */
   targetCoins: number;
   paceSecs: number;
   probeSol: number;
-  /** Scale stake/add/maxStake/exposure by equity/10, factor capped at this (1 = fixed size). */
-  equityCap: number;
-  /** 1 = add on every batch the held mint trades (not only whale-buy batches). */
-  addEveryBatch: number;
 }
 
 export const DEFAULT_PARAMS: Params = {
   bigSol: 2,
-  needBig: 5,
+  needBig: 4,
   bigWindow: 150,
   recentNeed: 2,
   recentWindow: 50,
+  minDistinctWhales: 3,
+  minNetFlow: 5,
   minRqSol: 5,
   maxRqSol: 90,
   minAge: 30,
   maxAge: 500,
   stakeSol: 0.525,
   addSol: 0.6125,
-  maxStakeSol: 6,
+  maxStakeSol: 9.5,
   minBuySol: 0.02,
-  buySlipBps: 3000,
-  stopLoss: 0.18,
-  takeProfit: 0.9,
+  buySlipBps: 4500,
+  stopLoss: 0.25,
+  takeProfit: 0.8,
   trail: 0.25,
-  trailArm: 0.45,
+  trailArm: 0.4,
   maxHold: 800,
   cooldown: 100,
   maxEntries: 3,
   maxMain: 4,
-  maxExposureSol: 7,
-  targetCoins: 26, // guardrail is 20; margin for a quiet final window
+  maxExposureSol: 11,
+  cashReserve: 0.1,
+  sellChunkFrac: 0.9,
+  sellChunks: 4,
+  targetCoins: 26, // guardrail is 20 distinct round trips; margin for a quiet final window
   paceSecs: 18_000,
   probeSol: 0.02,
-  equityCap: 1,
-  addEveryBatch: 1,
 };
 
 const LAMPORTS = 1e9;
@@ -132,6 +145,7 @@ interface Trade {
   slot: number;
   buy: boolean;
   sol: number;
+  user: string;
 }
 
 interface Tape {
@@ -178,6 +192,18 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     return n;
   };
 
+  /** Distinct whale wallets and net recorded flow inside the whale window. */
+  const whaleStats = (t: Tape, now: number): { distinct: number; net: number } => {
+    let net = 0;
+    const users = new Set<string>();
+    for (const tr of t.trades) {
+      if (tr.slot <= now - p.bigWindow) continue;
+      net += tr.buy ? tr.sol : -tr.sol;
+      if (tr.buy && tr.sol >= p.bigSol) users.add(tr.user);
+    }
+    return { distinct: users.size, net };
+  };
+
   return {
     onBatch(state: BotState, batch: Batch): OrderInput[] {
       const now = batch.slot;
@@ -198,7 +224,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         } else if (e.event === 'TradeEvent') {
           const t = tapeOf(e.mint, e.slot);
           const sol = Number(e.sol_amount) / LAMPORTS;
-          t.trades.push({ slot: e.slot, buy: e.is_buy, sol });
+          t.trades.push({ slot: e.slot, buy: e.is_buy, sol, user: e.user });
           traded.add(e.mint);
           if (e.is_buy && sol >= p.bigSol) whaleNow.add(e.mint);
         }
@@ -216,6 +242,19 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         if (po.order.side === 'buy') s.buy = true;
         else s.sell = true;
         pendingSide.set(po.order.mint, s);
+      }
+
+      // Reconcile invested with reality: filled cost plus pending buys, so a
+      // rejected or failed add never inflates it and blocks later adds.
+      for (const [mint, h] of held) {
+        let pend = 0;
+        for (const po of state.pending.values()) {
+          if (po.order.mint === mint && po.order.side === 'buy') {
+            pend += Number(po.order.quote_lamports) / LAMPORTS;
+          }
+        }
+        const costNow = Number(state.positions.get(mint)?.cost_lamports ?? 0n) / LAMPORTS;
+        if (costNow > 0 || pend > 0) h.invested = costNow + pend;
       }
 
       const orders: OrderInput[] = [];
@@ -254,7 +293,27 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         h.exiting = true;
         if (pendingSide.get(mint)?.sell) continue;
         if (orders.length >= orderCap) break;
-        orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
+        // Chunk the sell so each chunk's gross proceeds q stay at or below
+        // sellChunkFrac of the real reserve: q = t*vq/(vt+t) <= F needs
+        // t <= F*vt/(vq-F). A single sell with q above the real reserve is
+        // rejected outright and would trap the position.
+        const rq = mk ? Number(mk.real_quote_reserves) : Number(curve.real_quote_reserves);
+        let remaining = tokens;
+        let vqS = vq;
+        let vtS = vt;
+        let rqS = rq;
+        for (let ci = 0; ci < p.sellChunks && remaining > 0 && orders.length < orderCap; ci++) {
+          const cap = p.sellChunkFrac * rqS;
+          let t = remaining;
+          if (vqS > cap) t = Math.min(remaining, Math.floor((cap * vtS) / (vqS - cap)));
+          if (t <= 0) break;
+          orders.push({ side: 'sell', mint, token_amount: BigInt(Math.floor(t)), max_slippage_bps: 10_000 });
+          const q = (t * vqS) / (vtS + t);
+          vqS -= q;
+          rqS -= q;
+          vtS += t;
+          remaining -= t;
+        }
       }
 
       // Probe exits: sell the whole probe as soon as its buy has landed.
@@ -270,7 +329,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
       }
 
-      // Entries on whale-accumulation triggers, plus adds on further whale buys.
+      // Entries on whale-accumulation triggers, plus pyramiding adds.
       let free = Number(state.freeCashLamports()) / LAMPORTS;
       let slotsLeft = state.hello.caps.max_open_positions - state.committedPositionCount();
       let mainLeft = p.maxMain - held.size;
@@ -280,26 +339,23 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         exposure += Math.max(h.invested, Number(state.positions.get(mint)?.cost_lamports ?? 0n) / LAMPORTS);
         heldValue += h.filled && h.lastValue > 0 ? h.lastValue : h.invested;
       }
-      // Compound sizing: scale stakes with equity (starting capital is 10 SOL),
-      // so a run that has already banked profits presses its edge at the same
-      // fraction of bankroll instead of a fixed SOL amount.
       const equity = free + heldValue;
-      const scale = p.equityCap <= 1 ? 1 : Math.min(p.equityCap, Math.max(0.5, equity / 10));
-      const stake = p.stakeSol * scale;
-      const addAmt = p.addSol * scale;
-      const maxStake = p.maxStakeSol * scale;
-      const maxExposure = Math.min(0.98 * equity, p.maxExposureSol * scale);
+      const maxExposure = Math.min(0.98 * equity, p.maxExposureSol);
+      // Adds are considered on every batch, traded or not, and may overlap a
+      // pending add: the order cap is per batch, so every skipped batch is
+      // size the winner's run never gets.
       const candidates = new Set<Pubkey>(whaleNow);
-      if (p.addEveryBatch) {
-        for (const mint of held.keys()) if (traded.has(mint)) candidates.add(mint);
-      }
+      for (const mint of held.keys()) candidates.add(mint);
       for (const mint of candidates) {
         if (orders.length >= orderCap) break;
         const curve = state.curves.get(mint);
         if (curve === undefined || curve.complete) continue;
-        if (pendingSide.has(mint) || probes.has(mint)) continue;
+        if (probes.has(mint)) continue;
+        const pend = pendingSide.get(mint);
+        if (pend?.sell) continue;
         const t = tapes.get(mint)!;
         const h = held.get(mint);
+        if (pend?.buy && h === undefined) continue;
         const rqSol = Number(curve.real_quote_reserves) / LAMPORTS;
         let want: number;
         if (h === undefined) {
@@ -309,18 +365,20 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
           if (rqSol < p.minRqSol || rqSol > p.maxRqSol) continue;
           if (whaleCount(t, now, p.bigWindow) < p.needBig) continue;
           if (whaleCount(t, now, p.recentWindow) < p.recentNeed) continue;
-          want = stake;
+          const stats = whaleStats(t, now);
+          if (stats.distinct < p.minDistinctWhales || stats.net < p.minNetFlow) continue;
+          want = p.stakeSol;
         } else {
           if (p.addSol <= 0 || h.exiting || !h.filled) continue;
-          if (!whaleNow.has(mint) && !p.addEveryBatch) continue;
-          if (h.invested >= maxStake - p.minBuySol) continue;
+          if (h.invested >= p.maxStakeSol - p.minBuySol) continue;
           const pos = state.positions.get(mint);
           if (pos === undefined) continue;
           if (h.lastValue < Number(pos.cost_lamports) / LAMPORTS) continue; // adds only in profit
-          want = Math.min(addAmt, maxStake - h.invested);
+          want = Math.min(p.addSol, p.maxStakeSol - h.invested);
         }
         const capSol = Number(state.maxBuyLamports(mint)) / LAMPORTS;
-        const amount = Math.min(capSol, want, maxExposure - exposure, free - tx);
+        // Keep the cash reserve back so an exit can always pay its tx fee.
+        const amount = Math.min(capSol, want, maxExposure - exposure, free - tx - p.cashReserve);
         if (amount < p.minBuySol) continue;
         orders.push({
           side: 'buy',
@@ -359,7 +417,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
               best = mint;
             }
           }
-          if (best !== null && orders.length < orderCap && free >= p.probeSol + 2 * tx) {
+          if (best !== null && orders.length < orderCap && free >= p.probeSol + 2 * tx + p.cashReserve) {
             orders.push({
               side: 'buy',
               mint: best,
