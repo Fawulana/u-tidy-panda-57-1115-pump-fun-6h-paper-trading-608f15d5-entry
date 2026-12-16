@@ -13,10 +13,11 @@ Most bonding curves are extractive after the ~1.25% curve fee each way: broad re
 momentum, dip-buying, and launch sniping all bleed in the dev window. The one flow pattern
 with positive forward drift is repeated large buys. This bot enters only when at least five
 buys of 2+ SOL land inside 150 slots on a curve with enough real SOL reserve for the
-1%-of-reserve order cap to allow a meaningful position, then adds size on each further
-whale buy while the position is in profit. Exits are a 15% stop against cost, a wide
-trailing stop that arms after a 45% rise (the edge is in the right tail, so tight
-take-profits destroy it), and an 800-slot time limit.
+1%-of-reserve order cap to allow a meaningful position, then pyramids: while the
+position is in profit it adds size on every batch the curve trades (the order cap is
+per batch), up to a large per-curve maximum. Exits are an 18% stop against cost, a
+full take-profit just under a double, a wide trailing stop that arms after a 45% rise,
+and an 800-slot time limit.
 
 Tiny paced probe round trips on liquid, not-yet-traded coins keep the run comfortably above
 the 20-distinct-coin guardrail even if whale episodes are scarce in the final window.
